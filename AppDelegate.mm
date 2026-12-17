@@ -1,6 +1,8 @@
 #import "AppDelegate.h"
 #import "STPrivilegedTask.h"
 
+#import <Security/Security.h>
+
 #include <sys/sysctl.h>
 
 #ifdef __aarch64__
@@ -11,7 +13,7 @@
 
 const NSTimeInterval kDefaultTimeoutSecs = 60 * 60 * 12;  // 12 hours
 
-void showErrorModal(NSString* errorDecription) {
+void showErrorModal(NSString* errorDecription, bool allowManualDownload = true) {
   NSDictionary* info = [[NSBundle mainBundle] infoDictionary];
   NSDictionary* downloadURLs = [info objectForKey:@"TargetDownloadURLs"];
   NSURL* downloadURL = [NSURL URLWithString:[downloadURLs valueForKey:ARCH_KEY_NAME]];
@@ -26,19 +28,24 @@ void showErrorModal(NSString* errorDecription) {
   }
 
   NSAlert* alert = [[NSAlert alloc] init];
-  [alert addButtonWithTitle:(NSLocalizedString(@"errorDialog.downloadManuallyButton", nil))];
-  [alert addButtonWithTitle:(NSLocalizedString(@"dialog.cancelButton", nil))];
+  if (allowManualDownload) {
+    [alert addButtonWithTitle:NSLocalizedString(@"errorDialog.downloadManuallyButton", nil)];
+    [alert addButtonWithTitle:NSLocalizedString(@"dialog.cancelButton", nil)];
+  } else {
+    [alert addButtonWithTitle:NSLocalizedString(@"dialog.okButton", nil)];
+  }
   [alert setMessageText:[NSString stringWithFormat:(NSLocalizedString(@"errorDialog.title", nil)),
                                                    targetAppName]];
-  NSString* downloadManuallyMessage =
-      [NSString stringWithFormat:(NSLocalizedString(@"errorDialog.downloadManuallyMessage", nil)),
-                                 targetAppName];
+  NSString* downloadManuallyMessage = allowManualDownload
+      ? [NSString stringWithFormat:NSLocalizedString(@"errorDialog.downloadManuallyMessage", nil),
+                                   targetAppName]
+      : @"";
   [alert
       setInformativeText:[NSString stringWithFormat:@"%@%@", downloadManuallyMessage, errorText]];
   [alert setAlertStyle:NSAlertStyleCritical];
 
   [NSApp activateIgnoringOtherApps:YES];
-  if ([alert runModal] == NSAlertFirstButtonReturn) {
+  if ([alert runModal] == NSAlertFirstButtonReturn && allowManualDownload) {
     [[NSWorkspace sharedWorkspace] openURL:downloadURL];
   }
 
@@ -73,6 +80,60 @@ bool isBundleWritable() {
   } else {
     return false;
   }
+}
+
+static NSDictionary* installerSigningInfo() {
+  SecCodeRef installer = nullptr;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &installer) != errSecSuccess) {
+    return nil;
+  }
+
+  CFDictionaryRef signingInfo = nullptr;
+  OSStatus status = SecCodeCheckValidity(installer, kSecCSDefaultFlags, nullptr);
+  if (status == errSecSuccess) {
+    status = SecCodeCopySigningInformation(installer, kSecCSSigningInformation, &signingInfo);
+  }
+  CFRelease(installer);
+  if (status != errSecSuccess) {
+    return nil;
+  }
+
+  return CFBridgingRelease(signingInfo);
+}
+
+static OSStatus verifyDownloadedApp(NSURL* appURL, NSString* bundleID, NSString* teamID) {
+  NSNumber* isSymlink = nil;
+  if (![appURL getResourceValue:&isSymlink forKey:NSURLIsSymbolicLinkKey error:nil] ||
+      isSymlink.boolValue) {
+    return errSecCSReqFailed;
+  }
+  if (![[NSBundle bundleWithURL:appURL].bundleIdentifier isEqualToString:bundleID]) {
+    return errSecCSReqFailed;
+  }
+
+  // Match a Developer ID Application signature from the team that signed the installer.
+  // Checking the signing identifier also binds the bundle ID to the verified signature.
+  NSString* requirementText = [NSString stringWithFormat:
+      @"anchor apple generic and identifier \"%@\" and "
+       "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
+       "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and "
+       "certificate leaf[subject.OU] = \"%@\"", bundleID, teamID];
+  SecRequirementRef requirement = nullptr;
+  OSStatus status = SecRequirementCreateWithString((__bridge CFStringRef)requirementText,
+                                                    kSecCSDefaultFlags, &requirement);
+  if (status != errSecSuccess) {
+    return status;
+  }
+
+  SecStaticCodeRef app = nullptr;
+  status = SecStaticCodeCreateWithPath((__bridge CFURLRef)appURL, kSecCSDefaultFlags, &app);
+  if (status == errSecSuccess) {
+    status = SecStaticCodeCheckValidity(app, kSecCSCheckAllArchitectures | kSecCSCheckNestedCode,
+                                        requirement);
+    CFRelease(app);
+  }
+  CFRelease(requirement);
+  return status;
 }
 
 @interface AppDelegate ()
@@ -156,6 +217,21 @@ bool isBundleWritable() {
     return;
   }
 
+  // Packaging gives the signed installer the target app's bundle ID with a .dua suffix.
+  NSDictionary* signingInfo = installerSigningInfo();
+  NSString* installerBundleID = signingInfo[(__bridge NSString*)kSecCodeInfoIdentifier];
+  NSString* teamID = signingInfo[(__bridge NSString*)kSecCodeInfoTeamIdentifier];
+  NSString* suffix = @".dua";
+  if (![installerBundleID hasSuffix:suffix] || installerBundleID.length <= suffix.length ||
+      teamID.length == 0) {
+    showErrorModal(NSLocalizedStringWithDefaultValue(
+        @"error.invalidInstallerIdentity", nil, NSBundle.mainBundle,
+        @"The installer's signing identity or bundle identifier could not be verified.", @""), false);
+    return;
+  }
+  NSString* targetBundleID =
+      [installerBundleID substringToIndex:installerBundleID.length - suffix.length];
+
   self.window.title =
       [NSString stringWithFormat:(NSLocalizedString(@"installerDialog.title", nil)), targetAppName];
   self.label.stringValue =
@@ -206,8 +282,19 @@ bool isBundleWritable() {
               //
               // TODO(poiru): Support XZ archives.
               auto* fileManager = NSFileManager.defaultManager;
-              auto* tempDir =
-                  [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"download"];
+              NSError* stagingError = nil;
+              NSURL* stagingURL = [fileManager URLForDirectory:NSItemReplacementDirectory
+                                                     inDomain:NSUserDomainMask
+                                            appropriateForURL:NSBundle.mainBundle.bundleURL
+                                                       create:YES
+                                                        error:&stagingError];
+              if (!stagingURL) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  showErrorModal(stagingError);
+                });
+                return;
+              }
+              NSString* tempDir = stagingURL.path;
 
               NSTask* task = [[NSTask alloc] init];
               [task setLaunchPath:@"/usr/bin/unzip"];
@@ -229,6 +316,19 @@ bool isBundleWritable() {
               auto* sourcePath = [tempDir
                   stringByAppendingPathComponent:[NSString
                                                      stringWithFormat:@"%@.app", targetAppName]];
+              OSStatus status = verifyDownloadedApp([NSURL fileURLWithPath:sourcePath],
+                                                     targetBundleID, teamID);
+              if (status != errSecSuccess) {
+                NSLog(@"Downloaded app signature verification failed (%d)", (int)status);
+                [fileManager removeItemAtURL:stagingURL error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                  showErrorModal(NSLocalizedStringWithDefaultValue(
+                      @"error.invalidAppSignature", nil, NSBundle.mainBundle,
+                      @"The downloaded app's code signature could not be verified.", @""), false);
+                });
+                return;
+              }
+
               auto* targetPath = NSBundle.mainBundle.bundlePath;
               // Rename the final bundle in the temp directory to the target directory.
               // Lets first try using the rename() system call because it can do that

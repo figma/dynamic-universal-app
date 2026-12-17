@@ -41,7 +41,7 @@ xcodebuild -project DynamicUniversalApp.xcodeproj -configuration Release
 
 APP_DIR="build/Release/DynamicUniversalApp.app"
 INFO_PLIST="$APP_DIR/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c 'set CFBundleIdentifier com.figma.desktop.dynamic-universal-app' "$INFO_PLIST"
+/usr/libexec/PlistBuddy -c 'set CFBundleIdentifier com.figma.Desktop.dua' "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c 'set TargetAppName Figma' "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c 'set TargetDownloadURLs:aarch64 https://desktop.figma.com/mac-arm/Figma.zip' "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c 'set TargetDownloadURLs:x86_64 https://desktop.figma.com/mac/Figma.zip' "$INFO_PLIST"
@@ -53,5 +53,10 @@ mv DynamicUniversalApp.app Figma.app
 
 codesign --force --options=runtime --timestamp --sign "Developer ID Application: ..." Figma.app
 cd ~/figma/figma/desktop
-node scripts/notarize.js com.figma.desktop.dynamic-universal-app "$APP_DIR"
+node scripts/notarize.js com.figma.Desktop.dua "$APP_DIR"
 ```
+
+Set the installer's bundle identifier to the target app's bundle identifier
+followed by `.dua`. Sign both apps with Developer ID Application certificates
+from the same Apple Developer team. The installer verifies the downloaded
+app's code signature, signing team, and bundle identifier before installing it.
